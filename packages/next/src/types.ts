@@ -45,9 +45,14 @@ export type { Instant } from './build/segment-config/app/app-segment-config'
 export type { Instrumentation } from './server/instrumentation/types'
 export type {
   RouterTransitionType,
+  RouterTransitionPrefetch,
   RouterTransitionPrefetchIntent,
   RouterTransitionEvent,
   RouterTransitionStartEvent,
+  RouterTransitionCommitEvent,
+  RouterTransitionSettledEvent,
+  RouterTransitionRouteMismatchEvent,
+  RouterTransitionAbortEvent,
 } from './client/router-transition-types'
 
 /**

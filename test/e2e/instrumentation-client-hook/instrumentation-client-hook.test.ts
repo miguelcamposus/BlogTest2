@@ -1,6 +1,8 @@
 import { isNextDev, nextTestSetup } from 'e2e-utils'
 import { retry } from 'next-test-utils'
 import path from 'path'
+import type * as Playwright from 'playwright'
+import { createRouterAct } from 'router-act'
 
 describe('Instrumentation Client Hook', () => {
   describe.each([
@@ -51,6 +53,16 @@ describe('Instrumentation Client Hook', () => {
     const result = []
     for (const log of logs) {
       if (log.message.startsWith('[Router Transition Start]')) {
+        result.push(log.message)
+      }
+    }
+    return result
+  }
+
+  function filterNavigationCommitLogs(logs: Array<{ message: string }>) {
+    const result = []
+    for (const log of logs) {
+      if (log.message.startsWith('[Router Transition Commit]')) {
         result.push(log.message)
       }
     }
@@ -116,7 +128,7 @@ describe('Instrumentation Client Hook', () => {
     })
   })
 
-  describe('router transition start context', () => {
+  describe('router transition lifecycle', () => {
     const { next } = nextTestSetup({
       files: path.join(__dirname, 'app-router'),
       nextConfig: {
@@ -130,20 +142,41 @@ describe('Instrumentation Client Hook', () => {
       return browser.eval(`window.__ROUTER_TRANSITION_EVENTS`)
     }
 
-    it('reports transition metadata, source routes, and prefetch intent', async () => {
+    it('reports correlated lifecycle events and route information', async () => {
       const browser = await next.browser('/')
 
       await browser.elementByCss('a[href="/some-page"]').click()
       await browser.elementById('some-page')
 
-      const [start] = await getTransitionEvents(browser)
-      expect(start.phase).toBe('start')
+      await retry(async () => {
+        expect(
+          (await getTransitionEvents(browser)).map((event) => event.phase)
+        ).toEqual(['start', 'commit', 'settled'])
+      })
+
+      const [start, commit, settled] = await getTransitionEvents(browser)
       expect(start.url).toBe('/some-page')
       expect(start.navigateType).toBe('push')
       expect(typeof start.event.id).toBe('string')
       expect(start.event.timestamp).toBeGreaterThan(0)
       expect(start.event.fromRoutes).toEqual(['/'])
       expect(start.event.prefetchIntent).toBe('full')
+      expect(commit.event.routes).toEqual(['/some-page'])
+      if (isNextDev) {
+        expect(commit.event.prefetch).toBe('miss')
+      } else {
+        expect(['hit-route', 'hit-shell', 'miss']).toContain(
+          commit.event.prefetch
+        )
+      }
+      expect(commit.event.id).toBe(start.event.id)
+      expect(settled.event.id).toBe(start.event.id)
+      expect(commit.event.timestamp).toBeGreaterThanOrEqual(
+        start.event.timestamp
+      )
+      expect(settled.event.timestamp).toBeGreaterThanOrEqual(
+        commit.event.timestamp
+      )
     })
 
     it('reports a null prefetch intent for programmatic navigation', async () => {
@@ -168,7 +201,9 @@ describe('Instrumentation Client Hook', () => {
       await browser.elementById('home')
 
       expect(
-        (await getTransitionEvents(browser)).at(-1).event.fromRoutes
+        (await getTransitionEvents(browser))
+          .filter((e) => e.phase === 'start')
+          .at(-1).event.fromRoutes
       ).toEqual(['/blog/[slug]'])
 
       await browser.elementByCss('a[href="/dashboard"]').click()
@@ -178,7 +213,9 @@ describe('Instrumentation Client Hook', () => {
       await browser.elementById('home')
 
       expect(
-        (await getTransitionEvents(browser)).at(-1).event.fromRoutes
+        (await getTransitionEvents(browser))
+          .filter((e) => e.phase === 'start')
+          .at(-1).event.fromRoutes
       ).toEqual(['/dashboard', '/dashboard/@analytics'])
     })
 
@@ -189,7 +226,9 @@ describe('Instrumentation Client Hook', () => {
       await browser.elementById('home')
 
       expect(
-        (await getTransitionEvents(browser)).at(-1).event.fromRoutes
+        (await getTransitionEvents(browser))
+          .filter((e) => e.phase === 'start')
+          .at(-1).event.fromRoutes
       ).toEqual(['/about'])
     })
 
@@ -203,8 +242,177 @@ describe('Instrumentation Client Hook', () => {
       await browser.elementById('home')
 
       expect(
-        (await getTransitionEvents(browser)).at(-1).event.fromRoutes
+        (await getTransitionEvents(browser))
+          .filter((e) => e.phase === 'start')
+          .at(-1).event.fromRoutes
       ).toEqual(['/gallery', '/gallery/@modal/(.)photos/[id]'])
+    })
+
+    it('uses route patterns and puts the primary destination route first', async () => {
+      const browser = await next.browser('/')
+
+      await browser.elementByCss('a[href="/blog/hello"]').click()
+      await browser.elementById('blog-post')
+      await retry(async () => {
+        expect(
+          (await getTransitionEvents(browser)).some(
+            (event) => event.phase === 'commit'
+          )
+        ).toBe(true)
+      })
+      expect(
+        (await getTransitionEvents(browser))
+          .filter((event) => event.phase === 'commit')
+          .at(-1).event.routes
+      ).toEqual(['/blog/[slug]'])
+
+      await browser.elementByCss('a[href="/dashboard"]').click()
+      await browser.elementById('dashboard')
+      await browser.elementById('analytics')
+      await retry(async () => {
+        expect(
+          (await getTransitionEvents(browser))
+            .filter((event) => event.phase === 'commit')
+            .at(-1).event.routes
+        ).toEqual(['/dashboard', '/dashboard/@analytics'])
+      })
+    })
+
+    it('commits the shell before the response settles', async () => {
+      const browser = await next.browser('/')
+
+      await browser.elementByCss('a[href="/slow"]').click()
+      await browser.elementById('slow-shell')
+
+      await retry(async () => {
+        expect(
+          (await getTransitionEvents(browser)).some(
+            (event) => event.phase === 'commit'
+          )
+        ).toBe(true)
+      })
+      if (!process.env.IS_WEBPACK_TEST) {
+        expect(
+          (await getTransitionEvents(browser)).some(
+            (event) => event.phase === 'settled'
+          )
+        ).toBe(false)
+      }
+
+      await browser.elementById('slow-content')
+      await retry(async () => {
+        expect(
+          (await getTransitionEvents(browser)).map((event) => event.phase)
+        ).toEqual(['start', 'commit', 'settled'])
+      })
+    })
+
+    it('aborts a transition when it is superseded', async () => {
+      const browser = await next.browser('/')
+
+      await browser.elementByCss('a[href="/slow"]').click()
+      await retry(async () => {
+        expect((await getTransitionEvents(browser))[0].phase).toBe('start')
+      })
+
+      await browser.elementByCss('a[href="/some-page"]').click()
+      await browser.elementById('some-page')
+      await retry(async () => {
+        expect((await getTransitionEvents(browser)).at(-1).phase).toBe(
+          'settled'
+        )
+      })
+
+      const events = await getTransitionEvents(browser)
+      const firstId = events[0].event.id
+      const firstTerminalEvent = events.find(
+        (event) =>
+          event.event.id === firstId &&
+          (event.phase === 'abort' || event.phase === 'settled')
+      )
+      expect(firstTerminalEvent.phase).toBe('abort')
+      expect(firstTerminalEvent.event.reason).toBe('superseded')
+    })
+
+    it('does not emit transition events for a hash-only navigation', async () => {
+      const browser = await next.browser('/')
+
+      // A hash-only navigation (in-page anchor) only scrolls — it is not a
+      // route transition and must not produce any lifecycle events.
+      await browser.elementById('push-hash').click()
+      await retry(async () => {
+        expect(await browser.eval('location.hash')).toBe('#section')
+      })
+      expect(await getTransitionEvents(browser)).toEqual([])
+
+      // A subsequent real navigation still instruments, proving the hooks are
+      // installed and the empty result above is the hash-skip, not a dead hook.
+      await browser.elementByCss('a[href="/some-page"]').click()
+      await browser.elementById('some-page')
+      await retry(async () => {
+        expect(
+          (await getTransitionEvents(browser)).map((e) => e.phase)
+        ).toEqual(['start', 'commit', 'settled'])
+      })
+    })
+  })
+
+  describe('router transition route mismatch', () => {
+    const { next, isNextDev: isDevMode } = nextTestSetup({
+      files: path.join(__dirname, 'mismatch'),
+    })
+
+    // Prod-only: dev never prefetches, so the navigation takes the unknown-route
+    // path and never produces a tree mismatch.
+    if (isDevMode) {
+      it('is disabled in development', () => {})
+      return
+    }
+
+    async function getTransitionEvents(browser) {
+      return browser.eval(`window.__ROUTER_TRANSITION_EVENTS`)
+    }
+
+    it('emits a route-mismatch event when a navigation rewrites to a different route', async () => {
+      let page: Playwright.Page
+      const browser = await next.browser('/', {
+        beforePageLoad(p: Playwright.Page) {
+          page = p
+        },
+      })
+      const act = createRouterAct(page)
+
+      // Reveal the link so it prefetches page A.
+      const toggle = await browser.elementByCss(
+        'input[data-link-accordion="/dynamic-page/a?mismatch-rewrite=./b"]'
+      )
+      await act(async () => await toggle.click(), {
+        includes: 'Loading a...',
+      })
+
+      // Clicking navigates to the prefetched route A, but the proxy rewrites the
+      // navigation request to route B. The client detects the mismatch and
+      // recovers by rendering route B.
+      await act(async () => {
+        const link = await browser.elementByCss(
+          'a[href="/dynamic-page/a?mismatch-rewrite=./b"]'
+        )
+        await link.click()
+      }, [{ includes: 'Dynamic page b' }])
+      await browser.elementById('dynamic-page-content-b')
+
+      const events = await getTransitionEvents(browser)
+      const start = events.find((e) => e.phase === 'start')
+      const mismatch = events.find((e) => e.phase === 'route-mismatch')
+      expect(start).toBeDefined()
+      expect(mismatch).toBeDefined()
+      // The mismatch is correlated to the originating transition...
+      expect(mismatch.event.id).toBe(start.event.id)
+      // ...and is a milestone, not a terminal event, so its timestamp falls
+      // after the start.
+      expect(mismatch.event.timestamp).toBeGreaterThanOrEqual(
+        start.event.timestamp
+      )
     })
   })
 
@@ -267,6 +475,15 @@ describe('Instrumentation Client Hook', () => {
         '[Router Transition Start] [push] / a',
         '[Router Transition Start] [push] / b',
         '[Router Transition Start] [push] / user',
+      ])
+
+      expect(filterNavigationCommitLogs(await browser.log())).toEqual([
+        '[Router Transition Commit] [push] /some-page a',
+        '[Router Transition Commit] [push] /some-page b',
+        '[Router Transition Commit] [push] /some-page user',
+        '[Router Transition Commit] [push] / a',
+        '[Router Transition Commit] [push] / b',
+        '[Router Transition Commit] [push] / user',
       ])
     })
 

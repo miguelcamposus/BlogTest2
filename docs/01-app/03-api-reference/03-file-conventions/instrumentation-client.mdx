@@ -54,7 +54,7 @@ export function onRouterTransitionStart(
 }
 ```
 
-Additional router transition information is experimental. Enable it to receive a third `event` argument:
+The complete router transition lifecycle is experimental. Enable it to receive the third `event` argument and the `unstable_` commit, settled, mismatch, and abort hooks:
 
 ```ts filename="next.config.ts"
 import type { NextConfig } from 'next'
@@ -68,45 +68,137 @@ const nextConfig: NextConfig = {
 export default nextConfig
 ```
 
-The event includes the transition metadata and source context known when the navigation is dispatched:
+Then export any of the optional `unstable_` lifecycle hooks:
 
 ```ts filename="instrumentation-client.ts" switcher
-import type { RouterTransitionStartEvent, RouterTransitionType } from 'next'
+import type {
+  RouterTransitionAbortEvent,
+  RouterTransitionCommitEvent,
+  RouterTransitionRouteMismatchEvent,
+  RouterTransitionSettledEvent,
+  RouterTransitionStartEvent,
+  RouterTransitionType,
+} from 'next'
+
+const starts = new Map<string, number>()
 
 export function onRouterTransitionStart(
   url: string,
   navigationType: RouterTransitionType,
   { id, timestamp, fromRoutes, prefetchIntent }: RouterTransitionStartEvent
 ) {
-  console.log(id, timestamp, url, navigationType, fromRoutes, prefetchIntent)
+  console.log('Navigating from:', fromRoutes, prefetchIntent)
+  starts.set(id, timestamp)
+}
+
+export function unstable_onRouterTransitionCommit(
+  url: string,
+  navigationType: RouterTransitionType,
+  event: RouterTransitionCommitEvent
+) {
+  const start = starts.get(event.id)
+  if (start !== undefined) {
+    console.log('Time to navigation commit:', event.timestamp - start)
+  }
+}
+
+export function unstable_onRouterTransitionSettled(
+  url: string,
+  navigationType: RouterTransitionType,
+  { id, timestamp }: RouterTransitionSettledEvent
+) {
+  const start = starts.get(id)
+  if (start !== undefined) {
+    console.log('Time to navigation settled:', timestamp - start)
+    starts.delete(id)
+  }
+}
+
+export function unstable_onRouterTransitionAbort(
+  url: string,
+  navigationType: RouterTransitionType,
+  { id }: RouterTransitionAbortEvent
+) {
+  starts.delete(id)
+}
+
+export function unstable_onRouterTransitionRouteMismatch(
+  url: string,
+  navigationType: RouterTransitionType,
+  event: RouterTransitionRouteMismatchEvent
+) {
+  console.log('Route mismatch:', event.id, url)
 }
 ```
 
 ```js filename="instrumentation-client.js" switcher
+const starts = new Map()
+
 export function onRouterTransitionStart(url, navigationType, event) {
-  console.log(
-    event.id,
-    event.timestamp,
-    url,
-    navigationType,
-    event.fromRoutes,
-    event.prefetchIntent
-  )
+  console.log('Navigating from:', event.fromRoutes, event.prefetchIntent)
+  starts.set(event.id, event.timestamp)
+}
+
+export function unstable_onRouterTransitionCommit(url, navigationType, event) {
+  const start = starts.get(event.id)
+  if (start !== undefined) {
+    console.log('Time to navigation commit:', event.timestamp - start)
+  }
+}
+
+export function unstable_onRouterTransitionSettled(url, navigationType, event) {
+  const start = starts.get(event.id)
+  if (start !== undefined) {
+    console.log('Time to navigation settled:', event.timestamp - start)
+    starts.delete(event.id)
+  }
+}
+
+export function unstable_onRouterTransitionAbort(url, navigationType, event) {
+  starts.delete(event.id)
+}
+
+export function unstable_onRouterTransitionRouteMismatch(
+  url,
+  navigationType,
+  event
+) {
+  console.log('Route mismatch:', event.id, url)
 }
 ```
 
-`onRouterTransitionStart` receives:
+Each hook receives the same three parameters:
 
 - `url: string` - The URL being navigated to
 - `navigationType: 'push' | 'replace' | 'traverse'` - The type of navigation
 - `event.id` - An opaque ID shared by events for this transition
 - `event.timestamp` - A framework-captured Unix timestamp in milliseconds
+
+The available hooks are:
+
+| Hook                                       | Timing                                                                    |
+| ------------------------------------------ | ------------------------------------------------------------------------- |
+| `onRouterTransitionStart`                  | The navigation is dispatched.                                             |
+| `unstable_onRouterTransitionCommit`        | The first destination UI and URL commit.                                  |
+| `unstable_onRouterTransitionSettled`       | All router-owned response streams and retries finish.                     |
+| `unstable_onRouterTransitionRouteMismatch` | The live route tree differs from the prefetched or predicted route tree.  |
+| `unstable_onRouterTransitionAbort`         | The transition is superseded, falls back to a hard navigation, or errors. |
+
+`unstable_onRouterTransitionRouteMismatch` is diagnostic and non-terminal. It indicates that Next.js detected a different route tree and retried the navigation. The same transition will later settle or abort.
+
+The start event (`onRouterTransitionStart`) also includes:
+
 - `event.fromRoutes` - Route patterns visible before navigation. The primary `children` route is first, followed by parallel slots in deterministic order
 - `event.prefetchIntent` - For link navigations, whether the clicked link requested full prefetching (`full`), used automatic prefetching (`auto`), or did not request prefetching (`none`). For navigations with no associated link (programmatic `router.push()`/`router.replace()`, or browser back/forward) this is `null`, since no link prefetch intent applies
 
-Route entries use filesystem-style patterns, so a navigation away from `/blog/hello` may report `/blog/[slug]`.
+The commit event also includes:
 
-Hook errors are isolated and do not affect navigation or other hooks.
+- `routes`: Active route patterns in the destination UI. The primary `children` route is first, followed by parallel slots in deterministic order.
+- `prefetch`: Whether the navigation used a fully cached route (`hit-route`), a cached shell with dynamic data remaining (`hit-shell`), no matching prefetch (`miss`), or did not use prefetching (`none`).
+
+Route entries use filesystem-style patterns, so `/blog/hello` may report `/blog/[slug]`.
+
+`unstable_onRouterTransitionAbort` receives a `reason` of `superseded`, `hard-navigation`, or `error`. Every started transition ends with either `unstable_onRouterTransitionSettled` or `unstable_onRouterTransitionAbort`. Hook errors are isolated and do not affect navigation or other hooks.
 
 ## Performance considerations
 
@@ -126,7 +218,7 @@ This timing makes it ideal for setting up error tracking, analytics, and perform
 
 ## See also
 
-`next.config.js` plugins (for example, wrappers like `withSentry`) can register their own client instrumentation module via the [`instrumentationClientInject`](/docs/app/api-reference/config/next-config-js/instrumentationClientInject) option. Injected modules run before this file, in array order, and may export the same router transition start hook. Application code should continue to use this file convention directly.
+`next.config.js` plugins (for example, wrappers like `withSentry`) can register their own client instrumentation module via the [`instrumentationClientInject`](/docs/app/api-reference/config/next-config-js/instrumentationClientInject) option. Injected modules run before this file, in array order, and may export the same router transition hooks. Application code should continue to use this file convention directly.
 
 ## Examples
 
@@ -260,7 +352,7 @@ if (!window.ResizeObserver) {
 
 ## Version history
 
-| Version   | Changes                                               |
-| --------- | ----------------------------------------------------- |
-| `v16.3.0` | Experimental router transition start event introduced |
-| `v15.3`   | `instrumentation-client` introduced                   |
+| Version   | Changes                                                   |
+| --------- | --------------------------------------------------------- |
+| `v16.3.0` | Experimental router transition lifecycle hooks introduced |
+| `v15.3`   | `instrumentation-client` introduced                       |

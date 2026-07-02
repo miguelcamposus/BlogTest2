@@ -6,6 +6,7 @@ import {
   ACTION_SERVER_ACTION,
   ACTION_NAVIGATE,
   ACTION_RESTORE,
+  ACTION_SERVER_PATCH,
   type NavigateAction,
   ACTION_HMR_REFRESH,
   PrefetchKind,
@@ -38,7 +39,10 @@ import { setLinkForCurrentNavigation, type LinkInstance } from './links'
 import type { RouterTransitionPrefetchIntent } from '../router-transition-types'
 import type { GlobalErrorComponent } from './builtin/global-error'
 import { isJavaScriptURLString } from '../lib/javascript-url'
-import { startRouterTransition } from './router-transition'
+import {
+  abortRouterTransition,
+  startRouterTransition,
+} from './router-transition'
 
 export type DispatchStatePromise = React.Dispatch<ReducerState>
 
@@ -63,6 +67,14 @@ export type ActionQueueNode = {
   resolve: (value: ReducerState) => void
   reject: (err: Error) => void
   discarded?: boolean
+}
+
+function getActionTransitionId(action: ReducerActions): string | null {
+  return action.type === ACTION_NAVIGATE ||
+    action.type === ACTION_RESTORE ||
+    action.type === ACTION_SERVER_PATCH
+    ? action.transitionId
+    : null
 }
 
 function runRemainingActions(
@@ -133,6 +145,7 @@ async function runAction({
   if (isThenable(actionResult)) {
     actionResult.then(handleResult, (err) => {
       runRemainingActions(actionQueue, setState)
+      abortRouterTransition(getActionTransitionId(action.payload), 'error')
       action.reject(err)
     })
   } else {
@@ -258,6 +271,22 @@ function getAppRouterActionQueue(): AppRouterActionQueue {
   return globalActionQueue
 }
 
+// A hash-only navigation changes nothing but the URL fragment (same pathname
+// and query). The browser just scrolls — no new route is loaded and no data is
+// fetched — so it is not a real router transition. Mirrors the `onlyHashChange`
+// check the navigate reducer uses (segment-cache/navigation.ts).
+function isHashOnlyNavigation(
+  currentCanonicalUrl: string,
+  target: URL
+): boolean {
+  const current = new URL(currentCanonicalUrl, target)
+  return (
+    current.pathname === target.pathname &&
+    current.search === target.search &&
+    current.hash !== target.hash
+  )
+}
+
 export function dispatchNavigateAction(
   href: string,
   navigateType: NavigateAction['navigateType'],
@@ -281,11 +310,13 @@ export function dispatchNavigateAction(
   }
 
   setLinkForCurrentNavigation(linkInstanceRef)
-  startRouterTransition(
+  const { state } = getAppRouterActionQueue()
+  const transitionId = startRouterTransition(
     href,
     navigateType,
-    getAppRouterActionQueue().state.tree,
-    prefetchIntent
+    state.tree,
+    prefetchIntent,
+    isHashOnlyNavigation(state.canonicalUrl, url)
   )
 
   dispatchAppRouterAction({
@@ -295,6 +326,7 @@ export function dispatchNavigateAction(
     locationSearch: location.search,
     scrollBehavior,
     navigateType,
+    transitionId,
   })
 }
 
@@ -302,16 +334,20 @@ export function dispatchTraverseAction(
   href: string,
   historyState: AppHistoryState | undefined
 ) {
-  startRouterTransition(
+  const url = new URL(href)
+  const { state } = getAppRouterActionQueue()
+  const transitionId = startRouterTransition(
     href,
     'traverse',
-    getAppRouterActionQueue().state.tree,
-    null
+    state.tree,
+    null,
+    isHashOnlyNavigation(state.canonicalUrl, url)
   )
   dispatchAppRouterAction({
     type: ACTION_RESTORE,
-    url: new URL(href),
+    url,
     historyState,
+    transitionId,
   })
 }
 
@@ -365,7 +401,8 @@ function gesturePush(href: string, options?: NavigateOptions): void {
       state.nextUrl,
       freshnessPolicy,
       scrollBehavior,
-      'push'
+      'push',
+      null
     )
     dispatchGestureState(forkedGestureState)
   }

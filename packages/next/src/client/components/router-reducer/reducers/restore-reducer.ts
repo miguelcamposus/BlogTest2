@@ -9,6 +9,7 @@ import {
   getCurrentNavigationLock,
   spawnDynamicRequests,
   startPPRNavigation,
+  trackPrefetchedResponseEnds,
   type NavigationRequestAccumulation,
 } from '../ppr-navigations'
 import type { FlightRouterState } from '../../../../shared/lib/app-router-types'
@@ -32,6 +33,7 @@ export function restoreReducer(
   let treeToRestore: FlightRouterState | undefined
   let renderedSearch: string | undefined
   const historyState = action.historyState
+  const transitionId = action.transitionId
   if (historyState) {
     treeToRestore = historyState.tree
     renderedSearch = historyState.renderedSearch
@@ -51,6 +53,7 @@ export function restoreReducer(
   // during restores and refreshes.
   const accumulation: NavigationRequestAccumulation = {
     separateRefreshUrls: null,
+    prefetchedResponseEnds: null,
     scrollRef: null,
   }
   const restoreSeed = convertServerPatchToFullTree(
@@ -79,8 +82,9 @@ export function restoreReducer(
   )
 
   if (task === null) {
-    return completeHardNavigation(state, restoredUrl, 'replace')
+    return completeHardNavigation(state, restoredUrl, 'replace', transitionId)
   }
+  trackPrefetchedResponseEnds(accumulation, transitionId)
   spawnDynamicRequests(
     task,
     restoredUrl,
@@ -94,7 +98,8 @@ export function restoreReducer(
     null,
     // History traversal always uses 'replace'.
     'replace',
-    navigationLock
+    navigationLock,
+    transitionId
   )
   return completeTraverseNavigation(
     state,
@@ -102,6 +107,7 @@ export function restoreReducer(
     renderedSearch,
     task.node,
     task.route,
-    restoredNextUrl
+    restoredNextUrl,
+    transitionId
   )
 }
