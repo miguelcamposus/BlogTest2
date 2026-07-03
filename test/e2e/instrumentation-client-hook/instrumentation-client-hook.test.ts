@@ -116,7 +116,7 @@ describe('Instrumentation Client Hook', () => {
     })
   })
 
-  describe('router transition start context', () => {
+  describe('router transition lifecycle', () => {
     const { next } = nextTestSetup({
       files: path.join(__dirname, 'app-router'),
       nextConfig: {
@@ -130,7 +130,7 @@ describe('Instrumentation Client Hook', () => {
       return browser.eval(`window.__ROUTER_TRANSITION_EVENTS`)
     }
 
-    it('reports transition metadata, source routes, and prefetch intent', async () => {
+    it('reports the from route on start', async () => {
       const browser = await next.browser('/')
 
       await browser.elementByCss('a[href="/some-page"]').click()
@@ -142,69 +142,640 @@ describe('Instrumentation Client Hook', () => {
       expect(start.navigateType).toBe('push')
       expect(typeof start.event.id).toBe('string')
       expect(start.event.timestamp).toBeGreaterThan(0)
-      expect(start.event.fromRoutes).toEqual(['/'])
-      expect(start.event.prefetchIntent).toBe('full')
+      // The `from` route describes the page we navigated away from (the home
+      // page).
+      expect(start.event.from.routes).toEqual([{ template: '/', params: [] }])
+      expect(start.event.from.renderedPathname).toBe('/')
+      expect(start.event.from.searchParams).toEqual({})
+      // The event carries exactly id/timestamp/from — in particular no
+      // prefetchIntent and no raw router tree.
+      expect(Object.keys(start.event).sort()).toEqual([
+        'from',
+        'id',
+        'timestamp',
+      ])
+      expect(Object.keys(start.event.from).sort()).toEqual([
+        'canonicalUrl',
+        'renderedPathname',
+        'routes',
+        'searchParams',
+      ])
     })
 
-    it('reports a null prefetch intent for programmatic navigation', async () => {
+    it('reports a commit with a to route and the same id as its start', async () => {
       const browser = await next.browser('/')
 
-      await browser.elementById('push-some-page').click()
+      await browser.elementByCss('a[href="/some-page"]').click()
       await browser.elementById('some-page')
 
-      const [start] = await getTransitionEvents(browser)
-      expect(start.phase).toBe('start')
-      expect(start.url).toBe('/some-page')
-      expect(start.navigateType).toBe('push')
-      expect(start.event.prefetchIntent).toBe(null)
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.some((e) => e.phase === 'commit')).toBe(true)
+      })
+
+      const events = await getTransitionEvents(browser)
+      const start = events.find((e) => e.phase === 'start')
+      const commit = events.find((e) => e.phase === 'commit')
+      expect(commit.navigateType).toBe('push')
+      expect(commit.event.id).toBe(start.event.id)
+      expect(commit.event.timestamp).toBeGreaterThanOrEqual(
+        start.event.timestamp
+      )
+      expect(commit.event.to.routes).toEqual([
+        { template: '/some-page', params: [] },
+      ])
+      expect(commit.event.to.renderedPathname).toBe('/some-page')
     })
 
-    it('uses route patterns and puts the primary source route first', async () => {
+    it('completes the lifecycle for a route that was not prefetched', async () => {
+      const browser = await next.browser('/')
+
+      // Without a prefetch the destination state is produced asynchronously
+      // (the router blocks on the dynamic fetch); the commit must still be
+      // reported once that state is applied.
+      await browser.elementById('push-no-prefetch').click()
+      await browser.elementById('no-prefetch')
+
+      await retry(async () => {
+        const commit = (await getTransitionEvents(browser)).find(
+          (e) => e.phase === 'commit' && e.url === '/no-prefetch'
+        )
+        expect(commit?.event.to.renderedPathname).toBe('/no-prefetch')
+      })
+    })
+
+    it('aborts an in-flight transition replaced before it commits', async () => {
+      const browser = await next.browser('/')
+
+      await browser.elementById('abort-double-push').click()
+      await browser.elementById('dashboard')
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.some((e) => e.phase === 'abort')).toBe(true)
+      })
+
+      const events = await getTransitionEvents(browser)
+      const commit = events.find((e) => e.phase === 'commit')
+      const abort = events.find((e) => e.phase === 'abort')
+      // The later navigation (/dashboard) commits; the earlier (/some-page) is
+      // aborted, attributed to the commit that replaced it.
+      expect(commit.url).toBe('/dashboard')
+      expect(abort.url).toBe('/some-page')
+      expect(abort.event.replacedBy).toBe(commit.event.id)
+    })
+
+    it('emits matching trees for a hash-only navigation', async () => {
+      const browser = await next.browser('/')
+
+      await browser.elementById('push-hash').click()
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.some((e) => e.phase === 'commit')).toBe(true)
+      })
+
+      const events = await getTransitionEvents(browser)
+      const start = events.find((e) => e.phase === 'start')
+      const commit = events.find((e) => e.phase === 'commit')
+      // A hash-only navigation doesn't change the route, so the route identity
+      // (everything but the hash-bearing canonicalUrl) is unchanged — that's
+      // what consumers group by.
+      expect(commit.event.to.routes).toEqual(start.event.from.routes)
+      expect(commit.event.to.renderedPathname).toBe(
+        start.event.from.renderedPathname
+      )
+      expect(commit.event.to.searchParams).toEqual(
+        start.event.from.searchParams
+      )
+
+      // Traversing back across the hash boundary reuses the tree the same
+      // way, so the traverse commit reports the same unchanged route.
+      await browser.back()
+      await retry(async () => {
+        const traverseCommit = (await getTransitionEvents(browser)).find(
+          (e) => e.phase === 'commit' && e.navigateType === 'traverse'
+        )
+        expect(traverseCommit?.event.to.routes).toEqual(start.event.from.routes)
+      })
+    })
+
+    it('reports a traverse navigation on back/forward', async () => {
+      const browser = await next.browser('/')
+
+      await browser.elementByCss('a[href="/some-page"]').click()
+      await browser.elementById('some-page')
+      await browser.back()
+      await browser.elementById('home')
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(
+          events.some(
+            (e) => e.phase === 'commit' && e.navigateType === 'traverse'
+          )
+        ).toBe(true)
+      })
+
+      const traverseCommit = (await getTransitionEvents(browser)).find(
+        (e) => e.phase === 'commit' && e.navigateType === 'traverse'
+      )
+      expect(traverseCommit.event.to.routes).toEqual([
+        { template: '/', params: [] },
+      ])
+    })
+
+    it('renders dynamic segments as positional holes with positional params', async () => {
       const browser = await next.browser('/')
 
       await browser.elementByCss('a[href="/blog/hello"]').click()
       await browser.elementById('blog-post')
-      await browser.elementByCss('a[href="/"]').click()
-      await browser.elementById('home')
 
-      expect(
-        (await getTransitionEvents(browser)).at(-1).event.fromRoutes
-      ).toEqual(['/blog/[slug]'])
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.some((e) => e.phase === 'commit')).toBe(true)
+      })
 
-      await browser.elementByCss('a[href="/dashboard"]').click()
-      await browser.elementById('dashboard')
-      await browser.elementById('analytics')
-      await browser.elementByCss('a[href="/"]').click()
-      await browser.elementById('home')
-
-      expect(
-        (await getTransitionEvents(browser)).at(-1).event.fromRoutes
-      ).toEqual(['/dashboard', '/dashboard/@analytics'])
+      const commit = (await getTransitionEvents(browser)).find(
+        (e) => e.phase === 'commit'
+      )
+      expect(commit.event.to.routes).toEqual([
+        { template: '/blog/:1', params: ['hello'] },
+      ])
+      expect(commit.event.to.renderedPathname).toBe('/blog/hello')
     })
 
-    it('omits route groups from fromRoutes', async () => {
+    it('reports the post-rewrite pathname and search params for a middleware rewrite', async () => {
+      const browser = await next.browser('/')
+
+      // Middleware rewrites /rewrite-source to /rewrite-target and adds an
+      // `internal` search param (keeping the user's `q`).
+      await browser
+        .elementByCss('a[href="/rewrite-source?q=from-user"]')
+        .click()
+      await browser.elementById('rewrite-target')
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.some((e) => e.phase === 'commit')).toBe(true)
+      })
+
+      const commit = (await getTransitionEvents(browser)).find(
+        (e) => e.phase === 'commit'
+      )
+      // The address bar keeps the URL the user navigated to...
+      expect(commit.event.to.canonicalUrl).toBe('/rewrite-source?q=from-user')
+      // ...while the rendered pathname, route templates, and search params
+      // are post-rewrite: they describe what the server actually rendered,
+      // including the search param the middleware added.
+      expect(commit.event.to.renderedPathname).toBe('/rewrite-target')
+      expect(commit.event.to.routes).toEqual([
+        { template: '/rewrite-target', params: [] },
+      ])
+      expect(commit.event.to.searchParams).toEqual({
+        q: 'from-user',
+        internal: 'from-middleware',
+      })
+
+      // Navigating away reports the same post-rewrite route as `from`, so the
+      // next transition's start joins up with this one's commit.
+      await browser.elementByCss('a[href="/"]').click()
+      await browser.elementById('home')
+
+      const start = (await getTransitionEvents(browser))
+        .filter((e) => e.phase === 'start')
+        .at(-1)
+      expect(start.event.from.canonicalUrl).toBe('/rewrite-source?q=from-user')
+      expect(start.event.from.renderedPathname).toBe('/rewrite-target')
+      expect(start.event.from.searchParams).toEqual({
+        q: 'from-user',
+        internal: 'from-middleware',
+      })
+    })
+
+    it('keeps route param names out of events but reports search params verbatim', async () => {
+      const browser = await next.browser('/')
+
+      await browser.elementByCss('a[href="/blog/hello?tag=react"]').click()
+      await browser.elementById('blog-post')
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.some((e) => e.phase === 'commit')).toBe(true)
+      })
+
+      const commit = (await getTransitionEvents(browser)).find(
+        (e) => e.phase === 'commit'
+      )
+      // Log continuity: the dynamic segment is a positional hole. The param
+      // name (`slug`) is an app-internal identifier — renaming the `[slug]`
+      // folder must not change what consumers group logs by — so it appears
+      // nowhere in the event, neither as a template segment nor as a key.
+      expect(commit.event.to.routes).toEqual([
+        { template: '/blog/:1', params: ['hello'] },
+      ])
+      expect(JSON.stringify(commit.event)).not.toContain('slug')
+      // Search params are the exception: their names are already user-facing
+      // (they appear in the address bar itself), so they are kept verbatim.
+      expect(commit.event.to.searchParams).toEqual({ tag: 'react' })
+      expect(commit.event.to.canonicalUrl).toBe('/blog/hello?tag=react')
+      expect(commit.event.to.renderedPathname).toBe('/blog/hello')
+    })
+
+    it('omits route groups from route templates', async () => {
       const browser = await next.browser('/about')
 
       await browser.elementByCss('a[href="/"]').click()
       await browser.elementById('home')
 
-      expect(
-        (await getTransitionEvents(browser)).at(-1).event.fromRoutes
-      ).toEqual(['/about'])
+      const start = (await getTransitionEvents(browser)).find(
+        (e) => e.phase === 'start'
+      )
+      // The (marketing) group folder is not part of the route template.
+      expect(start.event.from.routes).toEqual([
+        { template: '/about', params: [] },
+      ])
     })
 
-    it('reports intercepted route patterns in fromRoutes', async () => {
+    it('includes parallel slots and reports the post-rewrite pathname for intercepted routes', async () => {
       const browser = await next.browser('/gallery')
 
       await browser.elementByCss('a[href="/gallery/photos/1"]').click()
       await browser.elementById('photo-modal')
 
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.some((e) => e.phase === 'commit')).toBe(true)
+      })
+
+      const commit = (await getTransitionEvents(browser)).find(
+        (e) => e.phase === 'commit'
+      )
+      // The intercepted modal keeps the gallery as the rendered (primary) route
+      // even though the browser URL is /gallery/photos/1. Params are scoped
+      // per template: the modal's own `:1` hole carries the photo id, while
+      // the primary gallery route has no holes — so the id is reported (and
+      // joinable) even though it belongs to a parallel slot, and there is no
+      // ambiguity about which template a param fills.
+      expect(commit.event.to.renderedPathname).toBe('/gallery')
+      expect(commit.event.to.routes).toEqual([
+        { template: '/gallery', params: [] },
+        { template: '/gallery/@modal/(.)photos/:1', params: ['1'] },
+      ])
+    })
+
+    it('runs commit exactly once per navigation', async () => {
+      const browser = await next.browser('/')
+
+      await browser.elementByCss('a[href="/some-page"]').click()
+      await browser.elementById('some-page')
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.filter((e) => e.phase === 'commit')).toHaveLength(1)
+      })
+      const events = await getTransitionEvents(browser)
+      expect(events.filter((e) => e.phase === 'start')).toHaveLength(1)
+      expect(events.filter((e) => e.phase === 'abort')).toHaveLength(0)
+    })
+
+    it('commits only the newest of three rapid pushes and aborts the older two', async () => {
+      const browser = await next.browser('/')
+
+      // Three navigations dispatched in a single click handler. Only the
+      // newest may commit; both older ones must abort, attributed to the
+      // newest transition's commit.
+      await browser.elementById('triple-push').click()
+      await browser.elementById('dashboard')
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.filter((e) => e.phase === 'commit')).toHaveLength(1)
+        expect(events.filter((e) => e.phase === 'abort')).toHaveLength(2)
+      })
+
+      const events = await getTransitionEvents(browser)
+      const starts = events.filter((e) => e.phase === 'start')
+      const commit = events.find((e) => e.phase === 'commit')
+      const aborts = events.filter((e) => e.phase === 'abort')
+      expect(starts.map((e) => e.url)).toEqual([
+        '/some-page',
+        '/blog/hello',
+        '/dashboard',
+      ])
+      // The commit belongs to the newest transition...
+      expect(commit.url).toBe('/dashboard')
+      expect(commit.event.id).toBe(starts[2].event.id)
+      // ...and the two older transitions abort in start order, each replaced
+      // by the newest transition's commit.
+      expect(aborts.map((e) => e.url)).toEqual(['/some-page', '/blog/hello'])
+      expect(aborts.map((e) => e.event.id)).toEqual([
+        starts[0].event.id,
+        starts[1].event.id,
+      ])
+      for (const abort of aborts) {
+        expect(abort.event.replacedBy).toBe(commit.event.id)
+        expect(Object.keys(abort.event).sort()).toEqual([
+          'id',
+          'replacedBy',
+          'timestamp',
+        ])
+      }
+      // Ordering: all starts precede the terminal events, and the commit is
+      // reported before the aborts it caused.
+      expect(events.map((e) => e.phase)).toEqual([
+        'start',
+        'start',
+        'start',
+        'commit',
+        'abort',
+        'abort',
+      ])
+
+      // The counts are terminal: a follow-up navigation adds exactly one
+      // start/commit pair and nothing else — no duplicate or late terminal
+      // events for the already-settled transitions.
       await browser.elementByCss('a[href="/"]').click()
       await browser.elementById('home')
+      await retry(async () => {
+        const after = await getTransitionEvents(browser)
+        expect(after.filter((e) => e.phase === 'commit')).toHaveLength(2)
+      })
+      const after = await getTransitionEvents(browser)
+      expect(after.filter((e) => e.phase === 'start')).toHaveLength(4)
+      expect(after.filter((e) => e.phase === 'abort')).toHaveLength(2)
+    })
 
+    it('does not let a refresh() racing an in-flight navigation emit or steal lifecycle events', async () => {
+      const browser = await next.browser('/')
+
+      // The click handler dispatches a navigation and a refresh in the same
+      // tick. The refresh derives a fresh tree from the navigation's
+      // not-yet-committed state, and React batches the two updates, so only
+      // the refresh's tree ever reaches HistoryUpdater. Settling the refresh
+      // action re-points the pending transition at the derived tree (see the
+      // destination-preserving arm of settleRouterTransition), so the
+      // navigation still reports its commit — the refresh itself must not
+      // emit any events of its own.
+      await browser.elementById('push-then-refresh').click()
+      await browser.elementById('no-prefetch')
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.filter((e) => e.phase === 'commit')).toHaveLength(1)
+      })
+
+      // The page rendered fresh server content. (Only the batch's final state
+      // mounts, so at least one render stamp is observable — the navigation's
+      // own intermediate state may legitimately never render.)
+      await retry(async () => {
+        const stamps = await browser.eval(
+          `Array.from(new Set(window.__NO_PREFETCH_RENDER_STAMPS || []))`
+        )
+        expect(stamps.length).toBeGreaterThanOrEqual(1)
+      })
+
+      const events = await getTransitionEvents(browser)
+      const starts = events.filter((e) => e.phase === 'start')
+      const commits = events.filter((e) => e.phase === 'commit')
+      expect(starts).toHaveLength(1)
+      expect(starts[0].url).toBe('/no-prefetch')
+      expect(commits).toHaveLength(1)
+      expect(commits[0].event.id).toBe(starts[0].event.id)
+      expect(commits[0].event.to.renderedPathname).toBe('/no-prefetch')
+      expect(events.filter((e) => e.phase === 'abort')).toHaveLength(0)
+
+      // The transition is settled, not starved: before the fix, its entry
+      // lingered in the pending buffer and the NEXT navigation's commit
+      // falsely reported it as aborted/replaced. A follow-up navigation
+      // must add exactly one start/commit pair and no aborts.
+      await browser.elementByCss('a[href="/"]').click()
+      await browser.elementById('home')
+      await retry(async () => {
+        const after = await getTransitionEvents(browser)
+        expect(after.filter((e) => e.phase === 'commit')).toHaveLength(2)
+      })
+      const after = await getTransitionEvents(browser)
+      expect(after.filter((e) => e.phase === 'start')).toHaveLength(2)
+      expect(after.filter((e) => e.phase === 'abort')).toHaveLength(0)
+    })
+
+    it('keeps exactly-once terminal accounting when a push races history.back()', async () => {
+      const browser = await next.browser('/')
+
+      // Build a history entry to traverse back to, and let its transition
+      // settle before clearing the log.
+      await browser.elementByCss('a[href="/some-page"]').click()
+      await browser.elementById('some-page')
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.filter((e) => e.phase === 'commit')).toHaveLength(1)
+      })
+      await browser.eval(`window.__ROUTER_TRANSITION_EVENTS.length = 0`)
+
+      // The race: a push is dispatched and immediately raced by a history
+      // traversal (popstate arrives asynchronously). Depending on timing
+      // either both transitions commit, or the traversal replaces the push —
+      // but every start must get exactly one terminal event either way.
+      await browser.elementById('push-then-back').click()
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        const starts = events.filter((e) => e.phase === 'start')
+        expect(starts).toHaveLength(2)
+        for (const start of starts) {
+          const terminals = events.filter(
+            (e) =>
+              (e.phase === 'commit' || e.phase === 'abort') &&
+              e.event.id === start.event.id
+          )
+          expect(terminals).toHaveLength(1)
+        }
+      })
+
+      const events = await getTransitionEvents(browser)
+      const starts = events.filter((e) => e.phase === 'start')
+      expect(starts[0].navigateType).toBe('push')
+      expect(starts[0].url).toBe('/blog/hello')
+      expect(starts[1].navigateType).toBe('traverse')
+      // Where the traversal lands depends on whether the push's history entry
+      // was applied before the browser processed back().
+      expect(['/', '/some-page']).toContain(starts[1].url)
+
+      const commits = events.filter((e) => e.phase === 'commit')
+      const aborts = events.filter((e) => e.phase === 'abort')
+      // Exactly one terminal event per start; no id may both commit and abort.
+      expect(commits.length + aborts.length).toBe(2)
+      // Only the push may abort, and only attributed to a commit that
+      // actually happened.
+      for (const abort of aborts) {
+        expect(abort.event.id).toBe(starts[0].event.id)
+        expect(commits.map((c) => c.event.id)).toContain(abort.event.replacedBy)
+      }
+    })
+
+    it('tracks two same-tick pushes to the current URL as distinct transitions', async () => {
+      const browser = await next.browser('/')
+
+      // Both pushes target the URL we are already on, so both destination
+      // states describe the same route. They must still be tracked as two
+      // distinct transitions: the newer one commits, the older one aborts.
+      await browser.elementById('double-same-page-push').click()
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.filter((e) => e.phase === 'commit')).toHaveLength(1)
+        expect(events.filter((e) => e.phase === 'abort')).toHaveLength(1)
+      })
+
+      const events = await getTransitionEvents(browser)
+      const starts = events.filter((e) => e.phase === 'start')
+      expect(starts).toHaveLength(2)
+      expect(starts[0].event.id).not.toBe(starts[1].event.id)
+      const commit = events.find((e) => e.phase === 'commit')
+      const abort = events.find((e) => e.phase === 'abort')
+      expect(commit.event.id).toBe(starts[1].event.id)
+      expect(abort.event.id).toBe(starts[0].event.id)
+      expect(abort.event.replacedBy).toBe(commit.event.id)
+      // Same-page navigation: the committed route is identical to the origin.
+      expect(commit.event.to.routes).toEqual([{ template: '/', params: [] }])
+      expect(commit.event.to.renderedPathname).toBe('/')
+    })
+
+    it('reports a replace navigation with a full lifecycle and a stable commit payload shape', async () => {
+      const browser = await next.browser('/')
+
+      await browser.elementById('replace-some-page').click()
+      await browser.elementById('some-page')
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.filter((e) => e.phase === 'commit')).toHaveLength(1)
+      })
+
+      const events = await getTransitionEvents(browser)
+      const start = events.find((e) => e.phase === 'start')
+      const commit = events.find((e) => e.phase === 'commit')
+      expect(start.navigateType).toBe('replace')
+      expect(commit.navigateType).toBe('replace')
+      expect(commit.url).toBe('/some-page')
+      expect(commit.event.id).toBe(start.event.id)
+      expect(commit.event.to.routes).toEqual([
+        { template: '/some-page', params: [] },
+      ])
+      // The commit event carries exactly id/timestamp/to.
+      expect(Object.keys(commit.event).sort()).toEqual([
+        'id',
+        'timestamp',
+        'to',
+      ])
+      expect(events.filter((e) => e.phase === 'abort')).toHaveLength(0)
+    })
+
+    it('reports catch-all params positionally as a string array', async () => {
+      const browser = await next.browser('/')
+
+      await browser.elementById('push-catch-all').click()
+      await browser.elementById('docs-page')
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.filter((e) => e.phase === 'commit')).toHaveLength(1)
+      })
+
+      const commit = (await getTransitionEvents(browser)).find(
+        (e) => e.phase === 'commit'
+      )
+      // The catch-all is a single positional hole whose value is the array of
+      // path segments.
+      expect(commit.event.to.routes).toEqual([
+        { template: '/docs/:1', params: [['a', 'b']] },
+      ])
+      expect(commit.event.to.renderedPathname).toBe('/docs/a/b')
+      expect(commit.event.to.canonicalUrl).toBe('/docs/a/b?x=1&x=2')
+      // Repeated search params are reported as an array, verbatim.
+      expect(commit.event.to.searchParams).toEqual({ x: ['1', '2'] })
+    })
+
+    // SKIPPED — documents a lifecycle gap rather than the expected behavior:
+    // a client-side navigation to an unmatched route bails out of the SPA
+    // navigation (updateCacheNodeOnNavigation returns null when the new
+    // segment is NOT_FOUND_SEGMENT_KEY) and performs an MPA full-page
+    // navigation instead. The `start` event fires, then the page unloads —
+    // no commit or abort ever follows. (The transition is untracked at the
+    // MPA fallback, so it at least can't resurface later as a bogus
+    // "replaced" abort; emitting a real terminal event for MPA/failed
+    // navigations is a TODO in untrackRouterTransition.) Verified
+    // empirically: after `router.push('/no-such-route')` the window state
+    // (including the event log) is reset by a full reload.
+    it.skip('completes the lifecycle for a navigation to the not-found route', async () => {
+      const browser = await next.browser('/')
+
+      await browser.elementById('push-missing').click()
+      await browser.elementById('not-found-page')
+
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.filter((e) => e.phase === 'commit')).toHaveLength(1)
+      })
+
+      const events = await getTransitionEvents(browser)
+      const start = events.find((e) => e.phase === 'start')
+      const commit = events.find((e) => e.phase === 'commit')
+      expect(start.url).toBe('/no-such-route')
+      expect(commit.event.id).toBe(start.event.id)
       expect(
-        (await getTransitionEvents(browser)).at(-1).event.fromRoutes
-      ).toEqual(['/gallery', '/gallery/@modal/(.)photos/[id]'])
+        commit.event.to.routes.some((route) =>
+          route.template.includes('_not-found')
+        )
+      ).toBe(true)
+      expect(events.filter((e) => e.phase === 'abort')).toHaveLength(0)
+    })
+
+    it('still delivers aborts and later lifecycles when a commit hook throws', async () => {
+      const browser = await next.browser('/')
+      await browser.eval(`window.__THROW_ON_COMMIT = true`)
+
+      await browser.elementById('triple-push').click()
+      await browser.elementById('dashboard')
+
+      // The commit hook threw, but the aborts for the two replaced
+      // transitions must still be delivered (error isolation).
+      await retry(async () => {
+        const events = await getTransitionEvents(browser)
+        expect(events.filter((e) => e.phase === 'abort')).toHaveLength(2)
+      })
+      const events = await getTransitionEvents(browser)
+      const starts = events.filter((e) => e.phase === 'start')
+      expect(starts).toHaveLength(3)
+      // The commit was not recorded (the hook threw before recording)...
+      expect(events.filter((e) => e.phase === 'commit')).toHaveLength(0)
+      // ...but the aborts still name the committing transition.
+      for (const abort of events.filter((e) => e.phase === 'abort')) {
+        expect(abort.event.replacedBy).toBe(starts[2].event.id)
+      }
+      expect(
+        (await browser.log()).filter((log) =>
+          log.message.includes(
+            'An instrumentation-client router transition hook failed'
+          )
+        )
+      ).toHaveLength(1)
+
+      // The failure is isolated to that one commit: with the hook behaving
+      // again, the next navigation reports a normal lifecycle.
+      await browser.eval(`window.__THROW_ON_COMMIT = false`)
+      await browser.elementByCss('a[href="/"]').click()
+      await browser.elementById('home')
+      await retry(async () => {
+        const after = await getTransitionEvents(browser)
+        expect(after.filter((e) => e.phase === 'commit')).toHaveLength(1)
+      })
+      const after = await getTransitionEvents(browser)
+      const lastStart = after.filter((e) => e.phase === 'start').at(-1)
+      const commit = after.find((e) => e.phase === 'commit')
+      expect(commit.event.id).toBe(lastStart.event.id)
+      expect(after.filter((e) => e.phase === 'abort')).toHaveLength(2)
     })
   })
 

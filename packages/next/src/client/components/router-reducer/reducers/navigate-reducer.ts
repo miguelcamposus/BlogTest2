@@ -26,6 +26,8 @@ export function navigateReducer(
 ): ReducerState {
   const { url, isExternalUrl, navigateType, scrollBehavior } = action
 
+  // For the full-page navigation branches below, settling the action with an
+  // MPA state untracks the instrumentation transition: it can never commit.
   if (isExternalUrl) {
     return completeHardNavigation(state, url, navigateType)
   }

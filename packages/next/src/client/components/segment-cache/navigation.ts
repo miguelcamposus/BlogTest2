@@ -207,7 +207,9 @@ function navigateImpl(
     navigateType,
     navigationLock
   ).catch(() => {
-    // If the navigation fails, return the current state
+    // If the navigation fails, return the current state. (Settling the action
+    // with the unchanged state untracks the instrumentation transition, so it
+    // can never be misreported as committed or replaced.)
     return state
   })
 }
@@ -369,7 +371,9 @@ export function navigateToKnownRoute(
       debugInfo
     )
   }
-  // Could not perform a SPA navigation. Revert to a full-page (MPA) navigation.
+  // Could not perform a SPA navigation. Revert to a full-page (MPA)
+  // navigation. (Settling the action with an MPA state untracks the
+  // instrumentation transition: it can never commit.)
   return completeHardNavigation(state, url, navigateType)
 }
 
@@ -481,7 +485,8 @@ async function navigateToUnknownRoute(
   })
   const result = await promiseForDynamicServerResponse
   if (typeof result === 'string') {
-    // This is an MPA navigation.
+    // This is an MPA navigation. (Settling the action with an MPA state
+    // untracks the instrumentation transition: it can never commit.)
     const redirectUrl = new URL(result, location.origin)
     return completeHardNavigation(state, redirectUrl, navigateType)
   }
