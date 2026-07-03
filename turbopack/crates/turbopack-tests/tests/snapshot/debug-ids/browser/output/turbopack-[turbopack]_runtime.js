@@ -1,4 +1,4 @@
-;!function(){try { var e="undefined"!=typeof globalThis?globalThis:"undefined"!=typeof global?global:"undefined"!=typeof window?window:"undefined"!=typeof self?self:{},n=(new e.Error).stack;n&&((e._debugIds|| (e._debugIds={}))[n]="62467749-dd85-c5e8-6351-2cc96ce7eeb2")}catch(e){}}();
+;!function(){try { var e="undefined"!=typeof globalThis?globalThis:"undefined"!=typeof global?global:"undefined"!=typeof window?window:"undefined"!=typeof self?self:{},n=(new e.Error).stack;n&&((e._debugIds|| (e._debugIds={}))[n]="04352660-741b-ef9a-237e-0a570760cfa3")}catch(e){}}();
 (() => {
 if (!Array.isArray(globalThis["TURBOPACK"])) {
     return;
@@ -616,6 +616,8 @@ function loadChunk(chunkData) {
     return loadChunkInternal(SourceType.Parent, this.m.id, chunkData);
 }
 browserContextPrototype.l = loadChunk;
+// `chunkPath` is the source chunk; it is `undefined` for entry-only registrations,
+// which have no self chunk.
 function loadInitialChunk(chunkPath, chunkData) {
     return loadChunkInternal(SourceType.Runtime, chunkPath, chunkData);
 }
@@ -1978,6 +1980,18 @@ let BACKEND;
                 }
             }
         },
+        // Handles an inlined entry-only registration. Load the entry's other chunks and run its
+        // runtime modules with no source chunk (`undefined`).
+        async registerEntry (params) {
+            for (const otherChunkData of params.otherChunks){
+                const otherChunkUrl = getChunkRelativeUrl(getChunkPath(otherChunkData));
+                getOrCreateResolver(otherChunkUrl);
+            }
+            await Promise.all(params.otherChunks.map((otherChunkData)=>loadInitialChunk(undefined, otherChunkData)));
+            for (const moduleId of params.runtimeModuleIds){
+                getOrInstantiateRuntimeModule(undefined, moduleId);
+            }
+        },
         /**
      * Loads the given chunk, and returns a promise that resolves once the chunk
      * has been loaded.
@@ -2259,14 +2273,21 @@ function _eval({ code, url, map }) {
     // eslint-disable-next-line no-eval
     return eval(code);
 }
+function registerChunkOrEntry(registration) {
+    if (Array.isArray(registration)) {
+        registerChunk(registration);
+    } else {
+        BACKEND.registerEntry(registration);
+    }
+}
 var chunksToRegister = globalThis["TURBOPACK"];
-globalThis["TURBOPACK"] = { push: registerChunk };
-chunksToRegister.forEach(registerChunk);
+globalThis["TURBOPACK"] = { push: registerChunkOrEntry };
+chunksToRegister.forEach(registerChunkOrEntry);
 var chunkListsToRegister = globalThis["TURBOPACK_CHUNK_LISTS"] || [];
 globalThis["TURBOPACK_CHUNK_LISTS"] = { push: registerChunkList };
 chunkListsToRegister.forEach(registerChunkList);
 })();
 
 
-//# debugId=62467749-dd85-c5e8-6351-2cc96ce7eeb2
+//# debugId=04352660-741b-ef9a-237e-0a570760cfa3
 //# sourceMappingURL=%5Bturbopack%5D_runtime.js.map
