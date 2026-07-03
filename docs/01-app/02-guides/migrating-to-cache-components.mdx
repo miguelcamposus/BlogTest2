@@ -355,10 +355,9 @@ Note the persistence difference. The `fetch` Data Cache persists cached response
 
 `unstable_cache` is replaced by the [`use cache`](/docs/app/api-reference/directives/use-cache) directive.
 
-Turn the wrapped function into a function with the `'use cache'` directive. The cache key is derived automatically from the arguments, so the key-parts array is no longer needed, and the `options` object maps to [`cacheLife`](/docs/app/api-reference/functions/cacheLife) and [`cacheTag`](/docs/app/api-reference/functions/cacheTag).
+For example, this `unstable_cache` call:
 
 ```tsx filename="app/lib/data.ts" switcher
-// Before
 import { unstable_cache } from 'next/cache'
 import { db } from '@/lib/db'
 
@@ -366,13 +365,12 @@ export const getUser = unstable_cache(
   async (id: string) => {
     return db.query.users.findFirst({ where: eq(users.id, id) })
   },
-  ['user'], // cache key prefix
+  ['user'],
   { tags: ['users'], revalidate: 3600 }
 )
 ```
 
 ```js filename="app/lib/data.js" switcher
-// Before
 import { unstable_cache } from 'next/cache'
 import { db } from '@/lib/db'
 
@@ -380,13 +378,14 @@ export const getUser = unstable_cache(
   async (id) => {
     return db.query.users.findFirst({ where: eq(users.id, id) })
   },
-  ['user'], // cache key prefix
+  ['user'],
   { tags: ['users'], revalidate: 3600 }
 )
 ```
 
+can be rewritten as a function that uses the `'use cache'` directive:
+
 ```tsx filename="app/lib/data.ts" switcher
-// After
 import { cacheLife, cacheTag } from 'next/cache'
 import { db } from '@/lib/db'
 
@@ -399,7 +398,6 @@ export async function getUser(id: string) {
 ```
 
 ```js filename="app/lib/data.js" switcher
-// After
 import { cacheLife, cacheTag } from 'next/cache'
 import { db } from '@/lib/db'
 
@@ -411,7 +409,9 @@ export async function getUser(id) {
 }
 ```
 
-Like the `fetch` Data Cache, `unstable_cache` persists cached values across deployments and serverless instances, while `use cache` does not. See [`fetch` cache options](#fetch-cache-options) above for the storage details.
+The wrapped function becomes the body of the cached function. `options.revalidate` becomes [`cacheLife()`](/docs/app/api-reference/functions/cacheLife), and `options.tags` becomes [`cacheTag()`](/docs/app/api-reference/functions/cacheTag). With `'use cache'`, the cache key is derived automatically from the function's arguments and captured closure variables, so `keyParts` is no longer needed.
+
+> **Good to know:** If the preset profiles don't closely match your `revalidate` option, use an [inline profile](/docs/app/api-reference/functions/cacheLife#inline-cache-profiles).
 
 ## On-demand revalidation (`revalidateTag`, `revalidatePath`, `updateTag`)
 
