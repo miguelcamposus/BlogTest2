@@ -2,7 +2,10 @@ use std::{ops::Deref, sync::Arc};
 
 use anyhow::Result;
 use futures_util::TryFutureExt;
-use napi::{JsFunction, bindgen_prelude::External};
+use napi::{
+    Env, Unknown as JsUnknown,
+    bindgen_prelude::{External, ExternalRef, PromiseRaw},
+};
 use napi_derive::napi;
 use next_api::{
     operation::OptionEndpoint,
@@ -145,50 +148,59 @@ async fn get_written_endpoint_with_issues_operation(
     .cell())
 }
 
-#[tracing::instrument(level = "info", name = "write endpoint to disk", skip_all)]
 #[napi]
-pub async fn endpoint_write_to_disk(
-    #[napi(ts_arg_type = "{ __napiType: \"Endpoint\" }")] endpoint: External<ExternalEndpoint>,
-) -> napi::Result<TurbopackResult<NapiWrittenEndpoint>> {
-    let ctx = endpoint.turbopack_ctx();
-    let endpoint_op = ***endpoint;
-    let (written, issues) = endpoint
-        .turbopack_ctx()
-        .turbo_tasks()
-        .run(async move {
-            let written_entrypoint_with_issues_op =
-                get_written_endpoint_with_issues_operation(endpoint_op);
-            let read = read_strongly_consistent_and_apply_effects(
-                written_entrypoint_with_issues_op,
-                |v| &v.effects,
-            )
-            .await?;
-            let WrittenEndpointWithIssues {
-                written, issues, ..
-            } = &*read;
+pub fn endpoint_write_to_disk<'env>(
+    env: &'env Env,
+    #[napi(ts_arg_type = "{ __napiType: \"Endpoint\" }")] endpoint: &External<ExternalEndpoint>,
+) -> napi::Result<PromiseRaw<'env, TurbopackResult<NapiWrittenEndpoint>>> {
+    let ctx = endpoint.turbopack_ctx().clone();
+    let endpoint_op = ****endpoint;
+    env.spawn_future(
+        async move {
+            let (written, issues) = ctx
+                .turbo_tasks()
+                .run(async move {
+                    let written_entrypoint_with_issues_op =
+                        get_written_endpoint_with_issues_operation(endpoint_op);
+                    let read = read_strongly_consistent_and_apply_effects(
+                        written_entrypoint_with_issues_op,
+                        |v| &v.effects,
+                    )
+                    .await?;
+                    let WrittenEndpointWithIssues {
+                        written, issues, ..
+                    } = &*read;
 
-            Ok((written.clone(), issues.clone()))
-        })
-        .or_else(|e| ctx.throw_turbopack_internal_result(&e.into()))
-        .await?;
-    Ok(TurbopackResult {
-        result: NapiWrittenEndpoint::from(written.map(ReadRef::into_owned)),
-        issues: issues.iter().map(|i| NapiIssue::from(&**i)).collect(),
-    })
+                    Ok((written.clone(), issues.clone()))
+                })
+                .or_else(|e| ctx.throw_turbopack_internal_result(&e.into()))
+                .await?;
+            Ok(TurbopackResult {
+                result: NapiWrittenEndpoint::from(written.map(ReadRef::into_owned)),
+                issues: issues.iter().map(|i| NapiIssue::from(&**i)).collect(),
+            })
+        }
+        .instrument(tracing::info_span!("write endpoint to disk")),
+    )
 }
 
 #[tracing::instrument(level = "info", name = "get server-side endpoint changes", skip_all)]
 #[napi(ts_return_type = "{ __napiType: \"RootTask\" }")]
 pub fn endpoint_server_changed_subscribe(
-    #[napi(ts_arg_type = "{ __napiType: \"Endpoint\" }")] endpoint: External<ExternalEndpoint>,
+    env: Env,
+    #[napi(ts_arg_type = "{ __napiType: \"Endpoint\" }")] endpoint: ExternalRef<ExternalEndpoint>,
     issues: bool,
-    func: JsFunction,
+    #[napi(ts_arg_type = "(...args: any[]) => any")] func: napi::bindgen_prelude::FunctionRef<
+        JsUnknown<'static>,
+        (),
+    >,
 ) -> napi::Result<External<RootTask>> {
     let turbopack_ctx = endpoint.turbopack_ctx().clone();
     let endpoint = ***endpoint;
     subscribe(
         turbopack_ctx,
-        func,
+        &env,
+        &func,
         move || {
             async move {
                 let issues_and_diags_op = subscribe_issues_and_diags_operation(endpoint, issues);
@@ -206,10 +218,10 @@ pub fn endpoint_server_changed_subscribe(
                 effects: _,
             } = &*ctx.value;
 
-            Ok(vec![TurbopackResult {
+            Ok(TurbopackResult {
                 result: (),
                 issues: issues.iter().map(|i| NapiIssue::from(&**i)).collect(),
-            }])
+            })
         },
     )
 }
@@ -263,14 +275,19 @@ async fn subscribe_issues_and_diags_operation(
 #[tracing::instrument(level = "info", name = "get client-side endpoint changes", skip_all)]
 #[napi(ts_return_type = "{ __napiType: \"RootTask\" }")]
 pub fn endpoint_client_changed_subscribe(
-    #[napi(ts_arg_type = "{ __napiType: \"Endpoint\" }")] endpoint: External<ExternalEndpoint>,
-    func: JsFunction,
+    env: Env,
+    #[napi(ts_arg_type = "{ __napiType: \"Endpoint\" }")] endpoint: ExternalRef<ExternalEndpoint>,
+    #[napi(ts_arg_type = "(...args: any[]) => any")] func: napi::bindgen_prelude::FunctionRef<
+        JsUnknown<'static>,
+        (),
+    >,
 ) -> napi::Result<External<RootTask>> {
     let turbopack_ctx = endpoint.turbopack_ctx().clone();
     let endpoint_op = ***endpoint;
     subscribe(
         turbopack_ctx,
-        func,
+        &env,
+        &func,
         move || {
             async move {
                 let changed_op = endpoint_client_changed_operation(endpoint_op);
@@ -288,10 +305,10 @@ pub fn endpoint_client_changed_subscribe(
             .instrument(tracing::info_span!("client changes subscription"))
         },
         |_| {
-            Ok(vec![TurbopackResult {
+            Ok(TurbopackResult {
                 result: (),
                 issues: vec![],
-            }])
+            })
         },
     )
 }
