@@ -34,7 +34,10 @@ import {
   type GuidanceKind,
   type GuidanceVariant,
 } from '../components/instant/instant-guidance'
-import { BLOCKING_ROUTE_NAVIGATION_EXPLANATION } from '../components/instant/instant-guidance-data'
+import {
+  BLOCKING_ROUTE_NAVIGATION_EXPLANATION,
+  BLOCKING_ROUTE_LINK_EXPLANATION,
+} from '../components/instant/instant-guidance-data'
 import { UnrenderedSegmentInfo } from '../components/instant/unrendered-segment-info'
 import { CodeFrame } from '../components/code-frame/code-frame'
 import { ErrorOverlayCallStack } from '../components/errors/error-overlay-call-stack/error-overlay-call-stack'
@@ -352,7 +355,7 @@ function InstantRuntimeError({
 export function getGuidanceVariant(message: string): GuidanceVariant {
   // Discriminates between `createRuntimeBodyError` and `createDynamicBodyError`
   if (
-    message.includes('encountered link data') &&
+    message.includes('encountered URL data') &&
     !message.includes('encountered uncached data')
   ) {
     return 'link'
@@ -411,6 +414,7 @@ export function isSyncIOClientError(message: string): boolean {
 export function isBlockingRouteInNavError(message: string): boolean {
   return (
     message.includes('or a navigation') ||
+    message.includes('while extracting a reusable shell') ||
     message.includes('Could not validate `instant`') ||
     message.includes(
       'Could not validate that a segment in your UI has instant navigation'
@@ -432,6 +436,14 @@ export function getBlockingRouteErrorDetails(
     return {
       type: 'client-hook',
       expression: clientHookMatch[1],
+    }
+  }
+
+  if (message.includes('while extracting a reusable shell')) {
+    return {
+      type: 'blocking-route',
+      variant: 'link',
+      inNavigation: true,
     }
   }
 
@@ -860,9 +872,7 @@ export function Errors({
           errorType={errorType}
           errorMessage={
             errorDetails.variant === 'link'
-              ? errorDetails.inNavigation
-                ? 'Next.js encountered link data during a navigation.'
-                : 'Next.js encountered link data during prerendering.'
+              ? 'Next.js encountered URL data outside of Suspense while extracting a reusable shell.'
               : errorDetails.variant === 'runtime'
                 ? errorDetails.inNavigation
                   ? 'Next.js encountered runtime data during a navigation.'
@@ -876,9 +886,11 @@ export function Errors({
               kind="blocking-route"
               variant={errorDetails.variant}
               explanation={
-                errorDetails.inNavigation
-                  ? BLOCKING_ROUTE_NAVIGATION_EXPLANATION
-                  : undefined
+                errorDetails.variant === 'link'
+                  ? BLOCKING_ROUTE_LINK_EXPLANATION
+                  : errorDetails.inNavigation
+                    ? BLOCKING_ROUTE_NAVIGATION_EXPLANATION
+                    : undefined
               }
             />
           }
@@ -959,8 +971,7 @@ export function Errors({
           errorMessage={
             errorDetails.variant === 'link' ? (
               <>
-                Next.js encountered link data in <code>generateMetadata()</code>
-                .
+                Next.js encountered URL data in <code>generateMetadata()</code>.
               </>
             ) : errorDetails.variant === 'runtime' ? (
               <>
@@ -1016,8 +1027,7 @@ export function Errors({
           errorMessage={
             errorDetails.variant === 'link' ? (
               <>
-                Next.js encountered link data in <code>generateViewport()</code>
-                .
+                Next.js encountered URL data in <code>generateViewport()</code>.
               </>
             ) : errorDetails.variant === 'runtime' ? (
               <>
